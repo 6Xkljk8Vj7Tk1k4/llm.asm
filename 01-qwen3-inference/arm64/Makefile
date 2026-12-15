@@ -10,6 +10,12 @@ THREAD_LDFLAGS := --wrap=matmul_q8_0_range
 endif
 
 .PHONY: all test smoke
+ifeq ($(PREFILL),1)
+ARM_BUILD := $(ARM_BUILD)/prefill
+ARM_ASFLAGS += --defsym PREFILL=1
+OBJECTS += prefill
+endif
+
 all: $(ARM_BUILD)/asm-llm
 
 $(ARM_BUILD):
