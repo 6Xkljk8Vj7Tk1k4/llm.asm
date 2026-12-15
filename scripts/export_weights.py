@@ -645,20 +645,38 @@ def _qkx_search(x, wts, nmax=15, rmin=-1.0, rdelta=0.1, nstep=20):
     xmax = np.max(x, axis=-1, keepdims=True)
     rng = np.where(xmax - xmin > 0, xmax - xmin, 1.0)
     centered = x - xmin
-    wx = wts * x
+    work = np.empty_like(centered)
     sw = np.sum(wts, axis=-1, keepdims=True)
-    sx = np.sum(wx, axis=-1, keepdims=True)
+    sx = np.sum(np.multiply(wts, x, out=work), axis=-1, keepdims=True)
     best_s = (rng / nmax)
     best_m = xmin
-    q = np.clip(np.rint(centered * (nmax / rng)), 0, nmax)
-    best_err = np.sum(wts * (best_s * q + best_m - x) ** 2, axis=-1, keepdims=True)
+    # Reuse the initial code array for every search step.
+    q = np.multiply(centered, nmax / rng)
+    np.rint(q, out=q)
+    np.clip(q, 0, nmax, out=q)
+
+    def weighted_error(scale, offset):
+        np.multiply(scale, q, out=work)
+        np.add(work, offset, out=work)
+        np.subtract(work, x, out=work)
+        np.square(work, out=work)
+        np.multiply(wts, work, out=work)
+        return np.sum(work, axis=-1, keepdims=True)
+
+    best_err = weighted_error(best_s, best_m)
     for k in range(nstep + 1):
         iscale = (rmin + rdelta * k + nmax) / rng
-        l = np.clip(np.rint(iscale * centered), 0, nmax)
-        wl = wts * l
-        sl = np.sum(wl, axis=-1, keepdims=True)
-        sl2 = np.sum(wl * l, axis=-1, keepdims=True)
-        sxl = np.sum(wx * l, axis=-1, keepdims=True)
+        np.multiply(iscale, centered, out=q)
+        np.rint(q, out=q)
+        np.clip(q, 0, nmax, out=q)
+        np.multiply(wts, q, out=work)
+        sl = np.sum(work, axis=-1, keepdims=True)
+        work *= q
+        sl2 = np.sum(work, axis=-1, keepdims=True)
+        # Preserve (weight * x) * q rounding, including weighted searches.
+        np.multiply(wts, x, out=work)
+        work *= q
+        sxl = np.sum(work, axis=-1, keepdims=True)
         D = sw * sl2 - sl * sl
         ok = D > 0
         Ds = np.where(ok, D, 1.0)
@@ -667,7 +685,7 @@ def _qkx_search(x, wts, nmax=15, rmin=-1.0, rdelta=0.1, nstep=20):
         pos = m > 0
         s = np.where(pos, sxl / np.where(sl2 > 0, sl2, 1.0), s)
         m = np.where(pos, 0.0, m)
-        err = np.sum(wts * (s * l + m - x) ** 2, axis=-1, keepdims=True)
+        err = weighted_error(s, m)
         better = ok & (err < best_err)
         best_s = np.where(better, s, best_s)
         best_m = np.where(better, m, best_m)
@@ -692,8 +710,14 @@ def _quantize_q4k_rows(w: np.ndarray, imp=None) -> bytes:
     mnq = np.clip(np.rint(mn / np.where(dmf > 0, dmf, 1.0)), 0, 63).astype(np.uint32)
     s_eff = (df * scq)[..., None]                      # [M, nsb, 8, 1]
     m_eff = (dmf * mnq)[..., None]
-    q = np.clip(np.rint((x + m_eff) / np.where(s_eff > 0, s_eff, 1.0)), 0, 15)
-    q = np.where(s_eff > 0, q, 0).astype(np.uint8).reshape(M, K // 64, 2, 32)
+    # Keep the existing promoted precision through rounding. A zero
+    # superblock scale produces zero codes without a second float array.
+    codes = np.add(x, m_eff)
+    codes /= np.where(s_eff > 0, s_eff, 1.0)
+    np.rint(codes, out=codes)
+    np.clip(codes, 0, 15, out=codes)
+    np.copyto(codes, 0, where=~(s_eff > 0))
+    q = codes.astype(np.uint8).reshape(M, K // 64, 2, 32)
     packed = (q[:, :, 0, :] | (q[:, :, 1, :] << 4)).astype(np.uint8).reshape(M, K // 2)
     hdr = np.zeros((M, nsb, 16), dtype=np.uint8)
     hdr[:, :, 0:2] = d.astype("<f2").view(np.uint8).reshape(M, nsb, 2)
