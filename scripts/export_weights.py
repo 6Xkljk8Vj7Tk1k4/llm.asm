@@ -90,6 +90,7 @@ import argparse
 from contextlib import closing
 import glob
 import json
+import math
 import os
 import struct
 import sys
@@ -253,13 +254,17 @@ class Checkpoint:
         path, dtype, shape, start, end = self._get(name)
         if dtype not in ("BF16", "F32", "F16"):
             raise ExportError(f"Unsupported dtype {dtype} for tensor {name}")
+        if not shape or not 0 <= r0 <= r1 <= shape[0]:
+            raise ExportError(f"tensor {name}: invalid row range [{r0}, {r1}) for shape {shape}")
         esize = 4 if dtype == "F32" else 2
-        row = int(np.prod(shape[1:], dtype=np.int64)) if len(shape) > 1 else 1
+        row = math.prod(shape[1:])
         if (end - start) != row * shape[0] * esize:
             raise ExportError(f"tensor {name}: data size does not match shape {shape} {dtype}")
         f = self._file(path)
         f.seek(start + r0 * row * esize)
         raw = f.read((r1 - r0) * row * esize)
+        if len(raw) != (r1 - r0) * row * esize:
+            raise ExportError(f"tensor {name}: short read from {path} for rows [{r0}, {r1})")
         out_shape = (r1 - r0,) + tuple(shape[1:])
         if dtype == "BF16":
             u16 = np.frombuffer(raw, dtype=np.uint16)
