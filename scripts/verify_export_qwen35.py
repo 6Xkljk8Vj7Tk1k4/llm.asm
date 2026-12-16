@@ -14,7 +14,7 @@ import json, os, struct, sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from export_weights import Checkpoint, FIB_MULT, HT_BITS, dequantize_q4_0_rows, tokenizer_ids  # noqa: E402
+from export_weights import Checkpoint, FIB_MULT, HT_BITS, MAX_MERGE_PROBES, bytes_to_unicode, dequantize_q4_0_rows, tokenizer_ids  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model-dir", required=True, help="HF model directory (config.json, safetensors, tokenizer.json)")
@@ -212,35 +212,60 @@ for l in range(L):
 
 # ---- tokenizer section sanity (layout per export_weights.build_tokenizer_blob)
 tb = H["off_tok"]
-b2t, offs, tbytes, ht = struct.unpack_from("<QQQQ", bytes(mm[tb:tb + 32]))
-n_tok_end = tb + ht  # blob start of merge table
-reg("tokenizer", tb, (ht - 0) + (1 << HT_BITS) * 16 + 0)  # tokenizer blob ends at its merge table end
+if tb + 32 > fsize:
+    sys.exit("tokenizer header outside file")
+b2t, offs, tbytes, ht = struct.unpack_from("<QQQQ", mm, tb)
+end = ht + (1 << HT_BITS) * 16
+reg("tokenizer", tb, end)
+if not (32 <= b2t and b2t + 256 * 4 <= offs and offs + 4 * (vocab + 1) <= tbytes <= ht
+        and tb + end <= fsize and all(x % 64 == 0 for x in (b2t, offs, tbytes, ht))):
+    check(False, "invalid tokenizer section bounds")
+    sys.exit(1)
 offs_arr = np.asarray(mm[tb + offs: tb + offs + 4 * (vocab + 1)]).view("<u4")
-tokb = lambda i: bytes(mm[tb + tbytes + offs_arr[i]: tb + tbytes + offs_arr[i + 1]])
-for tid, expect in ((TOK["user"], b"user"), (TOK["assistant"], b"assistant"), (TOK["im_end"], b"<|im_end|>"),
-                    (TOK["im_start"], b"<|im_start|>"), (TOK["think_end"], b"</think>"), (TOK["nl"], b"\n"), (TOK["nl2"], b"\n\n")):
-    check(tokb(tid) == expect, f"tok {tid} bytes {tokb(tid)!r} != {expect!r}")
+if offs_arr[0] != 0 or np.any(offs_arr[1:] < offs_arr[:-1]) or int(offs_arr[-1]) > ht - tbytes:
+    check(False, "invalid token byte offsets")
+    sys.exit(1)
+expected_ids = tokenizer_ids(tok_json, os.path.join(hf_dir, "tokenizer_config.json"))
+for name, value in TOK.items():
+    check(value == expected_ids[name], f"tokenizer id {name}: {value} != {expected_ids[name]}")
 check(H["eos1"] == TOK["im_end"] and H["eos2"] == TOK["endoftext"], "EOS ids")
-check(TOK["argmax_limit"] == tokenizer_ids(tok_json, os.path.join(hf_dir, "tokenizer_config.json"))["argmax_limit"],
-      f"argmax_limit {TOK['argmax_limit']}")
 htarr = np.asarray(mm[tb + ht: tb + ht + (1 << HT_BITS) * 16]).view(np.dtype([("k", "<u8"), ("m", "<u4"), ("r", "<u4")]))
 tj = json.load(open(tok_json))
 vcb = tj["model"]["vocab"]; merges = tj["model"]["merges"]
+alphabet = bytes_to_unicode()
+# Reconstruct decoded bytes independently of the serialized offset table.
+reverse = {ch: b for b, ch in alphabet.items()}
+pieces = {i: bytes(reverse[ch] for ch in symbol) for symbol, i in vcb.items()}
+pieces.update({a["id"]: a["content"].encode() for a in tj.get("added_tokens", [])})
+cfg_path = os.path.join(hf_dir, "tokenizer_config.json")
+if os.path.exists(cfg_path):
+    with open(cfg_path, encoding="utf-8") as f:
+        for key, entry in json.load(f).get("added_tokens_decoder", {}).items():
+            if not pieces.get(int(key)):
+                pieces[int(key)] = entry["content"].encode()
+raw = memoryview(mm)[tb + tbytes:tb + ht]
+for tid in range(vocab):
+    if raw[offs_arr[tid]:offs_arr[tid + 1]] != pieces.get(tid, b""):
+        check(False, f"decoded token bytes differ at id {tid}")
+        break
+byte_ids = np.frombuffer(mm, dtype="<u4", count=256, offset=tb + b2t)
+check(np.array_equal(byte_ids, [vcb[alphabet[b]] for b in range(256)]), "byte-to-token mapping")
+check(H["ht_mask"] == (1 << HT_BITS) - 1, "merge table mask")
+check(np.count_nonzero(htarr["r"] != 0xFFFFFFFF) == len(merges), "merge table occupancy")
 bad = 0
-rng = np.random.default_rng(0)
-ranks = list(range(min(3000, len(merges))))
-if merges:
-    ranks += list(rng.integers(0, len(merges), 20000))
+ranks = range(len(merges))
 for rank in ranks:
     a_, b_ = merges[rank].split(" ") if isinstance(merges[rank], str) else merges[rank]
     key = (vcb[a_] << 32) | vcb[b_]
     slot = ((key * FIB_MULT) & 0xFFFFFFFFFFFFFFFF) >> (64 - HT_BITS)
-    for _ in range(64):
+    for _ in range(MAX_MERGE_PROBES):
         if htarr[slot]["r"] == 0xFFFFFFFF:
             bad += 1; break
         if htarr[slot]["k"] == key:
             bad += htarr[slot]["r"] != rank or htarr[slot]["m"] != vcb[a_ + b_]; break
         slot = (slot + 1) & ((1 << HT_BITS) - 1)
+    else:
+        bad += 1
 check(bad == 0, f"{bad} merge-table lookups wrong")
 print(f"\ntokenizer: id bytes OK, {len(ranks)} merge lookups via Fibonacci probe OK" if bad == 0 else "")
 
