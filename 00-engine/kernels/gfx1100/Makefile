@@ -1,7 +1,7 @@
 # AMD RDNA3 (gfx1100, RX 7900 XTX) Linux-static bring-up over raw amdkfd ioctls.
 # Pure NASM + ld; llvm-mc is used only by verify-isa to check encodings.
 #
-# Dense Qwen3 inference only. No Qwen4/MoE support (frozen 2026-12-14).
+# Two engines: asm-llm-rdna3 (dense Qwen3) and asm-llm-qwen4 (Qwen4-35B-A3B).
 # Host sources are shared from gfx1032 via -DGFX1100 (CONTRIBUTING.md: no fork-copies).
 
 NASM      ?= nasm
@@ -36,6 +36,37 @@ ENG_OBJS  := $(BUILD)/kfd.o $(BUILD)/gpu_model.o $(BUILD)/kquant_host.o $(BUILD)
              $(BUILD)/tokenizer.o $(BUILD)/pretok.o $(BUILD)/math.o
 
 all: $(BUILD)/test_hello $(BUILD)/test_bw $(BUILD)/test_gemv $(BUILD)/test_gemv_k $(BUILD)/$(ENGINE)
+
+# Qwen4-35B-A3B: gfx1032's qwen4_model.asm backend and kernels, assembled with rdna3.inc (gemv_q5k and
+# gemv_q6k are gfx1100's interleaved ones). gfx1201 includes this Makefile but has no Qwen4 target yet.
+ifeq ($(MCPU),gfx1100)
+# Every kernel that qwen4_model.asm includes
+Q4_REFS := $(shell sed -n 's/^%include "\(.*_kernel\)\.inc"$$/\1/p' $(GFX1032)/qwen4_model.asm)
+Q4_OBJS := $(BUILD)/kfd_q4.o $(BUILD)/qwen4_model.o $(BUILD)/cpu_moe.o $(BUILD)/kquant_host.o $(BUILD)/main_q4.o \
+           $(BUILD)/gguf_loader_q4.o $(BUILD)/tokenizer_gguf.o $(BUILD)/sampling.o $(BUILD)/syscalls.o \
+           $(BUILD)/tokenizer.o $(BUILD)/pretok.o $(BUILD)/math.o
+Q4_DEFS ?=
+
+all: $(BUILD)/asm-llm-qwen4
+
+$(BUILD)/kfd_q4.o: $(GFX1032)/kfd.asm $(GFX1032)/kfd_consts.inc $(KFD_DEPS) | $(BUILD)
+	$(NASM) $(NASMFLAGS) $(HOSTFLAGS) -DQWEN4 -o $@ $<
+
+$(BUILD)/qwen4_model.o: $(GFX1032)/qwen4_model.asm $(wildcard $(GFX1032)/*.inc) $(ISA_DEPS) $(KQUANTS) | $(BUILD)
+	$(NASM) $(ENGFLAGS) $(HOSTFLAGS) -DQWEN4 $(Q4_DEFS) -o $@ $<
+
+$(BUILD)/cpu_moe.o: $(GFX1032)/cpu_moe.asm $(GFX1032)/cpu_q8_kernels.inc | $(BUILD)
+	$(NASM) $(ENGFLAGS) -I$(GFX1032)/ -o $@ $<
+
+$(BUILD)/main_q4.o: $(DENSE)/main.asm $(DENSE)/prompt_file.inc $(DENSE)/serve_abi.inc | $(BUILD)
+	$(NASM) $(ENGFLAGS) -DRDNA2 $(GFXFLAGS) -DQWEN4 -o $@ $<
+
+$(BUILD)/gguf_loader_q4.o: $(DENSE)/gguf_loader.asm | $(BUILD)
+	$(NASM) $(ENGFLAGS) -DRDNA2 $(GFXFLAGS) -DQWEN4 -o $@ $<
+
+$(BUILD)/asm-llm-qwen4: $(Q4_OBJS)
+	$(LD) $(LDFLAGS) -o $@ $(Q4_OBJS)
+endif
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -81,7 +112,7 @@ test-hello: $(BUILD)/test_hello
 	$(BUILD)/test_hello $(TEST_ARGS)
 
 verify-isa:
-	KDIR=$(GFX1100) INC_DIR=$(GFX1032) MCPU=$(MCPU) MACROS=$(ISA) $(GFX1032)/verify_isa.sh
+	KDIR=$(GFX1100) INC_DIR=$(GFX1032) MCPU=$(MCPU) MACROS=$(ISA) SHARED_REFS="$(Q4_REFS)" $(GFX1032)/verify_isa.sh
 
 clean:
 	rm -rf $(BUILD)/* 2>/dev/null || true
