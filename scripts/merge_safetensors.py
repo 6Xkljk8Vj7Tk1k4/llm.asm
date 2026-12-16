@@ -10,6 +10,7 @@ Tensors are copied byte-for-byte in chunks (low RAM); the header is rebuilt with
 fresh data offsets. On success, the output file is replaced atomically. An
 output symlink is followed to its target.
 """
+from itertools import groupby
 import json
 import math
 import os
@@ -65,10 +66,19 @@ def main() -> int:
     layouts = {}  # shard path -> (payload size, tensor ranges)
     for path in shards:
         with open(path, "rb") as f:
-            (n,) = struct.unpack("<Q", f.read(8))
+            size = os.fstat(f.fileno()).st_size
+            prefix = f.read(8)
+            n = int.from_bytes(prefix, "little")
+            if len(prefix) != 8 or n > size - 8:
+                print(f"truncated shard header in {path!r}", file=sys.stderr)
+                return 2
             # Keep duplicate names visible and distinguish objects from JSON arrays.
-            header = json.loads(f.read(n), object_pairs_hook=tuple)
-            layouts[path] = (os.fstat(f.fileno()).st_size - (8 + n), [])
+            try:
+                header = json.loads(f.read(n), object_pairs_hook=tuple)
+            except ValueError as exc:
+                print(f"invalid shard header in {path!r}: {exc}", file=sys.stderr)
+                return 2
+            layouts[path] = (size - (8 + n), [])
         if not isinstance(header, tuple):
             print(f"expected a header object in {path!r}", file=sys.stderr)
             return 2
@@ -144,17 +154,19 @@ def main() -> int:
         with open(tmp_path, "wb") as out:
             out.write(struct.pack("<Q", len(hb)))
             out.write(hb)
-            for _, meta, path, base in tensors:
-                start, end = meta["data_offsets"]
+            buf = memoryview(bytearray(min(off, CHUNK)))
+            for path, group in groupby(tensors, key=lambda entry: entry[2]):
                 with open(path, "rb") as f:
-                    f.seek(base + start)
-                    left = end - start
-                    while left:
-                        buf = f.read(min(left, CHUNK))
-                        if not buf:
-                            raise EOFError(f"truncated shard: {path}")
-                        out.write(buf)
-                        left -= len(buf)
+                    for _, meta, _, base in group:
+                        start, end = meta["data_offsets"]
+                        f.seek(base + start)
+                        left = end - start
+                        while left:
+                            count = f.readinto(buf[:left])
+                            if not count:
+                                raise EOFError(f"truncated shard: {path}")
+                            out.write(buf[:count])
+                            left -= count
             if existing is not None:
                 os.chmod(tmp_path, existing.st_mode & 0o777)
             out.flush()
