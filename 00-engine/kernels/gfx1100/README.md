@@ -53,7 +53,7 @@ instruction. The order of operations inside every row is unchanged, so results a
 | `gemv_q6k` | Q6_K: top 2 bits merged, two i8 scales per sub-block |
 | `rmsnorm` | one 256-thread group, LDS cross-wave sum |
 | `qkrope` | per-head QK-RMSNorm, NeoX RoPE, K/V append to cache |
-| `attn` | one q head per group: scores in LDS, softmax, `P·V` |
+| `attn` | one q head per group: scores in LDS, softmax, `P·V` with 32 V loads in flight per wave |
 | `swiglu` | `silu(g) * u` with `v_exp_f32` / `v_rcp_f32` |
 | `argmax` | two passes, lowest index wins ties |
 
@@ -76,13 +76,23 @@ the 96 MB Infinity Cache, so those figures can include cache hits:
 on runs started right after it (not investigated further).
 
 Engine, `-p "$(python3 -c "print('The quick brown fox jumps over the lazy dog. ' * 100)")" -n 128`,
-median of 3 after one warm-up run:
+median of 3 after one warm-up run (2026-12-16):
 
 | Model | Prefill (1013 tokens, token by token) | Decode |
 |---|---:|---:|
-| Qwen3-0.6B Q8_0 | 333 tok/s | 257 tok/s (127 tokens) |
-| Qwen3-0.6B Q4_K_M | 321 tok/s | 271 tok/s (98 tokens, EOS) |
-| Qwen3-8B Q4_K_M | 91 tok/s | 80 tok/s (127 tokens) |
+| Qwen3-0.6B Q8_0 | 383 tok/s | 329 tok/s (127 tokens) |
+| Qwen3-0.6B Q4_K_M | 371 tok/s | 353 tok/s (98 tokens, EOS) |
+| Qwen3-8B Q4_K_M | 94 tok/s | 87 tok/s (127 tokens) |
+
+Decode speed of Qwen3-8B Q4_K_M by context length, before (4 V loads in flight per wave in `attn`) and now
+(32). `--raw -n 32`, the same sentence repeated, `--max-seq 8192` for the last two, median of 3:
+
+| Context (tokens) | 4 loads | 32 loads |
+|---:|---:|---:|
+| 11 | 89.7 tok/s | 89.7 tok/s |
+| 1701 | 73.7 tok/s | 85.1 tok/s |
+| 4001 | 59.0 tok/s | 78.5 tok/s |
+| 8001 | 44.0 tok/s | 68.5 tok/s |
 
 Greedy tokens against `../gfx1032/tools/qwen3_ref.py`: Q8_0 8/8, 48/48 and 16/16 after a 1013-token
 prompt; Q4_K_M, Q5_K_M and IQ4_XS 48/48 each (closest top-1/top-2 gaps 0.025, 0.023, 0.051); 8B Q4_K_M
