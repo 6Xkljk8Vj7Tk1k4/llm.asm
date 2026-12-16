@@ -26,6 +26,9 @@ tok_json = args.tokenizer or os.path.join(hf_dir, "tokenizer.json")
 fsize = os.path.getsize(asm_path)
 mm = np.memmap(asm_path, dtype=np.uint8, mode="r")
 hdr = bytes(mm[:256])
+if len(hdr) < 256:
+    print("FAIL: truncated v3 header")
+    sys.exit(1)
 u32 = lambda o: struct.unpack_from("<I", hdr, o)[0]
 u64 = lambda o: struct.unpack_from("<Q", hdr, o)[0]
 H = dict(version=u32(4), dim=u32(8), hidden=u32(12), n_layers=u32(16), n_heads=u32(20), n_kv=u32(24), head_dim=u32(28),
@@ -45,7 +48,8 @@ def check(cond, msg):
 
 check(hdr[:4] == b"ASML" and H["version"] == 3, "magic/version")
 check(H["file_size"] == fsize, f"header file_size {H['file_size']} != actual {fsize}")
-check(not any(hdr[216:256]), "reserved header bytes 216..255 nonzero")
+check(not any(hdr[120:128] + hdr[172:176] + hdr[216:256]), "reserved v3 header bytes nonzero")
+check(H["flags"] & 2 and not H["flags"] & ~7, "invalid Qwen3.5 base flags")
 
 # ---- HF side
 cfg = json.load(open(os.path.join(hf_dir, "config.json")))
@@ -63,8 +67,15 @@ dim, ff, L = H["dim"], H["hidden"], H["n_layers"]
 nh, nkv, hd = H["n_heads"], H["n_kv"], H["head_dim"]
 check((dim, ff, L, nh, nkv, hd) == (cfgj["hidden_size"], cfgj["intermediate_size"], cfgj["num_hidden_layers"],
       cfgj["num_attention_heads"], cfgj["num_key_value_heads"], cfgj["head_dim"]), "header dims vs config")
+check(H["vocab"] == cfgj["vocab_size"], "vocabulary size vs config")
+if fails:
+    sys.exit(1)
 types = cfgj["layer_types"]
 check(H["type_mask"] == sum(1 << l for l, t in enumerate(types) if t == "linear_attention"), "layer_type_mask")
+rope = cfgj.get("rope_parameters", {})
+theta = rope["rope_theta"] if "rope_theta" in rope else cfgj["rope_theta"]
+check(hdr[40:48] == struct.pack("<ff", float(cfgj["rms_norm_eps"]), float(theta)),
+      "normalization epsilon or RoPE theta vs config")
 rot = int(cfgj["head_dim"] * cfgj.get("rope_parameters", {}).get("partial_rotary_factor", 1.0))
 check(H["rot"] == rot and H["flags2"] & ~4 == (2 | int(gate)) and H["conv_k"] == cfgj["linear_conv_kernel_dim"]
       and (H["n_lk"], H["n_lv"], H["lk"], H["lv"]) == (Hk, Hv, Dk, Dv), "linear/rotary header fields vs config")
@@ -75,8 +86,16 @@ rowb = lambda K: K + (K // 32) * SB
 rowb4 = lambda K: K // 2 + K // 16  # Q4_0: packed nibbles + fp16 scales
 
 # ---- descriptor table
-tab = bytes(mm[H["off_table"]:H["off_table"] + 136 * L])
+table = H["off_table"]
+if table < 256 or table % 64 or table + 136 * L > fsize:
+    check(False, "invalid descriptor table extent")
+    sys.exit(1)
+tab = bytes(mm[table:table + 136 * L])
 descs = [struct.unpack_from("<II16Q", tab, 136 * l) for l in range(L)]
+for l, desc in enumerate(descs):
+    check(desc[0] == int(types[l] == "linear_attention"), f"layer {l} type vs config")
+if fails:
+    sys.exit(1)
 SLOT_NAMES = {0: {0: "in_norm", 1: "post_norm", 2: "W_proj(q|k|v|gate)", 3: "W_out(o_proj)", 4: "W_gateup", 5: "W_down", 6: "q_norm", 7: "k_norm"},
               1: {0: "in_norm", 1: "post_norm", 2: "W_proj(qkv|z)", 3: "W_out(out_proj)", 4: "W_gateup", 5: "W_down", 6: "conv_w[4][C]",
                   7: "negExpA", 8: "dt_bias", 9: "gnorm_w", 10: "W_b f32", 11: "W_a f32"}}
@@ -88,7 +107,7 @@ for l in sorted({0, types.index("full_attention") if "full_attention" in types e
         print(f"   slot {i:2d} {nm:20s} off={d[2 + i]:>12,}  mod64={d[2 + i] % 64}")
 
 # ---- region bookkeeping (alignment / in-file / no overlap)
-regions = []
+regions = [(0, 256, "header"), (table, table + len(tab), "descriptors")]
 def reg(name, off, n):
     check(off % 64 == 0, f"{name}: off {off} not 64-aligned")
     check(0 < off and off + n <= fsize, f"{name}: [{off},{off + n}) outside file")
@@ -166,7 +185,6 @@ for l in range(L):
     d = descs[l]; s = d[2:]
     q4 = lambda slot: (d[1] >> 2 * slot & 3) == 1
     lin = types[l] == "linear_attention"
-    check(d[0] == (1 if lin else 0), f"layer {l} type")
     check(d[1] & ~0x550 == 0 and (d[1] == 0 or H["flags2"] & 4), f"layer {l} weight types 0x{d[1]:x}")
     p = f"layers.{l}."
     f32_compare("in/post_norm(1+w)", s[0], hf(p + "input_layernorm.weight") + 1.0, f"L{l}.in_norm")
@@ -272,8 +290,6 @@ print(f"\ntokenizer: id bytes OK, {len(ranks)} merge lookups via Fibonacci probe
 # ---- overlap check
 regions.sort()
 for (a0, a1, an), (b0, b1, bn) in zip(regions, regions[1:]):
-    if bn == "tokenizer" or an == "tokenizer":
-        continue
     check(a1 <= b0, f"overlap {an} [{a0},{a1}) vs {bn} [{b0},{b1})")
 
 print(f"\nfile size {fsize:,} B ({fsize / 2**30:.3f} GiB); regions checked {len(regions)}")
