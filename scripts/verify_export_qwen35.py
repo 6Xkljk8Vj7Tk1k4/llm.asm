@@ -124,6 +124,11 @@ def rec(cls, **kw):
     if "exact" in kw:
         s["exact"] &= kw["exact"]
 
+def absolute_error(deq, expected):
+    # Both dequantizers return private float32 storage, dead after this comparison.
+    np.subtract(deq, expected, out=deq)
+    return np.abs(deq, out=deq)
+
 def q8_compare(cls, off, mats_fn, M, K, name, q4=False):
     """mats_fn(r0, r1) -> expected f32 [r1-r0, K] for rows of the stored matrix (after layout transform)."""
     if q4:
@@ -134,23 +139,29 @@ def q8_compare(cls, off, mats_fn, M, K, name, q4=False):
     for r0 in range(0, M, 4096):
         r1 = min(M, r0 + 4096)
         raw = np.asarray(mm[off + r0 * rowb(K): off + r1 * rowb(K)]).reshape(r1 - r0, rowb(K))
-        q = raw[:, :K].view(np.int8).reshape(r1 - r0, nb, 32).astype(np.float32)
+        q = raw[:, :K].view(np.int8).reshape(r1 - r0, nb, 32)
         sc = raw[:, K:].copy().view("<f2" if SB == 2 else "<f4").astype(np.float32).reshape(r1 - r0, nb)
         deq = q * sc[:, :, None]
         w = mats_fn(r0, r1).reshape(r1 - r0, nb, 32)
-        err = np.abs(deq - w)
+        err = absolute_error(deq, w)
         amax = np.abs(w).max(-1)
         step = amax / 127.0
         ok = amax >= 1e-5 if SB == 2 else amax > 0
         # FP16 scale underflow can erase a whole tiny block. Keep the
         # absolute bound, but do not treat its 100% relative loss as a
         # failure of the one-percent test for representable blocks.
-        check(np.all(err.max(-1)[~ok] <= amax[~ok]), f"{name}: tiny-block absolute error exceeds amax")
+        block_error = err.max(-1)
+        check(np.all(block_error[~ok] <= amax[~ok]), f"{name}: tiny-block absolute error exceeds amax")
         tiny[0] += int(((amax > 0) & ~ok).sum())
-        mx_abs = max(mx_abs, float(err.max()))
-        if ok.any():
-            mx_steps = max(mx_steps, float((err.max(-1)[ok] / step[ok]).max()))
-        num += float((err[ok].astype(np.float64) ** 2).sum()); den += float((w[ok].astype(np.float64) ** 2).sum())
+        mx_abs = max(mx_abs, float(block_error.max()))
+        if ok.all():
+            mx_steps = max(mx_steps, float((block_error / step).max()))
+        elif ok.any():
+            mx_steps = max(mx_steps, float((block_error[ok] / step[ok]).max()))
+            err, w = err[ok], w[ok]
+        else:
+            continue
+        num += float((err.astype(np.float64) ** 2).sum()); den += float((w.astype(np.float64) ** 2).sum())
     rec(cls, max_abs=mx_abs, max_steps=mx_steps, rel=(num / max(den, 1e-30)) ** 0.5)
     stats[cls]["tiny"] = stats[cls].get("tiny", 0) + tiny[0]
 
@@ -161,7 +172,7 @@ def q4_compare(cls, off, mats_fn, M, K, name):
         r1 = min(M, r0 + 4096)
         deq = dequantize_q4_0_rows(bytes(mm[off + r0 * rowb4(K): off + r1 * rowb4(K)]), r1 - r0, K)
         w = mats_fn(r0, r1).reshape(r1 - r0, K)
-        err = np.abs(deq - w)
+        err = absolute_error(deq, w)
         mx_abs = max(mx_abs, float(err.max()))
         num += float((err.astype(np.float64) ** 2).sum()); den += float((w.astype(np.float64) ** 2).sum())
     rec(cls, max_abs=mx_abs, rel=(num / max(den, 1e-30)) ** 0.5)
