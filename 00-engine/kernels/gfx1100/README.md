@@ -1,7 +1,8 @@
 # AMD RDNA3 (`gfx1100`, RX 7900 XTX) — Linux-static engine
 
 Pure x86-64 NASM driver over raw `amdkfd` ioctls plus hand-assembled RDNA3
-kernels, and a dense Qwen3 inference engine on top of them. No libc,
+kernels, and two inference engines on top of them: dense Qwen3 and
+[Qwen4-35B-A3B](#qwen4-35b-a3b-asm-llm-qwen4). No libc,
 libhsakmt, ROCr, or clang. `llvm-mc` is used only to check encodings.
 
 Host sources are shared with `gfx1032` via `%ifdef GFX1100` (CONTRIBUTING.md:
@@ -10,7 +11,7 @@ no fork-copies). The `gfx1100/Makefile` compiles `../gfx1032/kfd.asm` and
 RSRC1_GFX11 descriptors.
 
 ```sh
-make            # tests + build/asm-llm-rdna3 (static), GPU only
+make            # tests + build/asm-llm-rdna3 and build/asm-llm-qwen4 (static)
 
 make test-hello # queue smoke test on GPU 0 (./build/test_hello <index> for another)
 make test-gemv  # Q8_0 GEMV: exact vs CPU, then bandwidth from VRAM and from RAM
@@ -20,6 +21,8 @@ make verify-isa # hand-assembled bytes == llvm-mc -mcpu=gfx1100
 
 build/asm-llm-rdna3 -m Qwen3-0.6B-Q8_0.gguf -p "The capital of France is" -n 32
 build/asm-llm-rdna3 -m Qwen3-8B-Q4_K_M.gguf --chat           # fits in VRAM
+# Qwen4-35B-A3B: give the first split; the PLE shard (-00002-of-00002) is found next to it
+build/asm-llm-qwen4 -m Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --max-seq 65536 -p "The capital of France is" -n 32
 ```
 
 ## Engine
@@ -92,13 +95,45 @@ Known limits: prompts are read token by token (no batched GEMM yet); the GEMVs o
 (e.g. 1024-row K/V projections are ~1 wave per SIMD), so decode is bound by memory latency and the
 ~330 dispatches per token more than by bandwidth; `max_seq` defaults to 2048 as on gfx1032.
 
+## Qwen4-35B-A3B (`asm-llm-qwen4`)
+
+This is the backend of the [RX 6600 port](../gfx1032/README.md#qwen4-35b-a3b-on-the-rx-6600-asm-llm-qwen4),
+`../gfx1032/qwen4_model.asm`, assembled with `rdna3.inc`. A 24 GB card holds the whole model: the dense weights
+(2.3 GiB), all 40 layers of routed experts (16.6 GiB) and the f16 KV cache up to the backend's limit of 131072
+tokens. The CPU only reads the embedding and PLE rows. When less VRAM is free, the expert layers that do not fit
+run on the CPU, as on the RX 6600.
+
+No kernel is copied. `gemv_q5k` and `gemv_q6k` are this directory's interleaved versions, all others are
+gfx1032's `.inc` files. `rdna3.inc` covers the two places where more than an opcode number differs:
+
+- `v_cvt_f32_f16` from `v128` and up takes the VOP3 form. In the short form, bit 7 of a 16-bit operand selects
+  the high half of `v0`-`v127`.
+- `s_memrealtime` is gone. The profiling kernel `tstamp` reads the clock with `s_sendmsg_rtn_b64`.
+
+Measured on the RX 7900 XTX (UD-IQ4_XS, greedy, `-n 128`, GGUF files in the page cache, median of 3, 2026-12-16):
+
+| Prompt | Tokens | Prefill | Decode |
+|---|---:|---:|---:|
+| `--raw -p "The capital of France is"` | 5 | | 83 tok/s |
+| the top-level README and a question about it, `--max-seq 16384` | 8678 | 193 tok/s | 80 tok/s |
+| the same plus `00-engine/README.md`, `--max-seq 65536` | 13028 | 192 tok/s | 80 tok/s |
+
+Loading takes 5 s from the page cache and 25 s from an NVMe drive.
+
+Checked against `../gfx1032/tools/qwen4_ref.py`: 16/16 greedy tokens after "The capital of France is", and 30/30
+with a small indexer top_k (`Q4_DEFS=-DQSA_TOPK=16` and the env var `QSA_TOPK=16`). `res` after each of the 40
+layers matches to a relative error of 2.4e-5 to 8.9e-5, with the same 8 experts in every layer
+(`Q4_DEFS=-DQ4DBG` and `tools/qwen4_cmp.py`). With 14 expert layers forced onto the CPU, the same 200 tokens
+come out at 70 tok/s.
+
 ## Files
 
 | File | Role |
 |---|---|
 | `rdna3.inc` | NASM macros that emit RDNA3 machine code and the 64-byte HSA kernel descriptor |
-| `*_kernel.s` | llvm-mc (`-mcpu=gfx1100`) reference sources of all 13 kernels |
+| `*_kernel.s` | llvm-mc (`-mcpu=gfx1100`) reference sources of the dense engine's kernels and `tstamp`. The other Qwen4 kernels are checked against `../gfx1032/*_kernel.s`, which llvm-mc also accepts for gfx1100 |
 | `*_kernel.inc` | gfx1100's own kernels: the four K-quant GEMVs (rows interleaved) and `bw`; the other eight are `../gfx1032/*_kernel.inc` assembled with `rdna3.inc` (same macro calls, RDNA3 encodings) |
+| `../gfx1032/qwen4_model.asm`, `../gfx1032/cpu_moe.asm` | Qwen4-35B-A3B backend and its CPU experts |
 | `../gfx1032/test_hello.asm` | M1 (GTT output) + M2 (VRAM output) smoke test |
 | `../gfx1032/test_gemv.asm` | `gemv_q8` exactness + bandwidth |
 | `../gfx1032/test_gemv_k.asm` | Q4_K / Q5_K / Q6_K / IQ4_XS GEMV exactness + bandwidth |

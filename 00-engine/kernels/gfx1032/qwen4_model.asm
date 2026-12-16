@@ -1,5 +1,6 @@
 ; ============================================================================
-; qwen4_model.asm - Qwen4-35B-A3B (qwen4exp) decode on AMD RDNA2 (gfx1032)
+; qwen4_model.asm - Qwen4-35B-A3B (qwen4exp) decode on AMD RDNA2 (gfx1032) and,
+; built by ../gfx1100/Makefile, RDNA3 (gfx1100)
 ;
 ; Backend for kernels/sm86/dense/main.asm built with -DQWEN4 (same entry
 ; points as gpu_model.asm). The main GGUF holds the model; the PLE n-gram
@@ -22,7 +23,7 @@ default rel
 %include "constants.inc"
 %include "gguf_consts.inc"
 %include "kfd_consts.inc"
-%include "rdna2.inc"
+%include "rdna_target.inc"
 
 extern g_kfd, kfd_init, kfd_alloc, kfd_enqueue, kfd_submit, kfd_wait
 extern kfd_dispatch, kfd_eputs, kfd_eputu, kfd_avail_vram, kfd_eputhex

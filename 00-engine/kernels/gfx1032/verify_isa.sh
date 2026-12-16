@@ -11,6 +11,8 @@ set -euo pipefail
 # Also used for gfx1100 and gfx1201 (see ../gfx1100/Makefile): KDIR = the directory with the .s references and the
 # target's own .inc files, INC_DIR = where the .inc of kernels it shares with gfx1032 live, MACROS = the
 # ISA macro file. The defaults check gfx1032 exactly as before. Tool names can be overridden (e.g. llvm-mc-18).
+# SHARED_REFS = more kernels to check. One without a .s of its own in KDIR uses INC_DIR's .s: llvm-mc accepts the
+# RDNA2 mnemonics for gfx1100.
 cd "${KDIR:-$(dirname "$0")}"
 MCPU=${MCPU:-gfx1032}
 MACROS=${MACROS:-rdna2.inc}
@@ -40,13 +42,15 @@ sys.exit(got != ref)
 incs=(*_kernel.inc)
 if [ -n "$INC_DIR" ]; then
     for s in *_kernel.s; do [ -f "${s%.s}.inc" ] || incs+=("$INC_DIR/${s%.s}.inc"); done
+    for k in ${SHARED_REFS:-}; do [ -f "$k.s" ] || incs+=("$INC_DIR/$k.inc"); done
 fi
 for inc in "${incs[@]}"; do
     base=$(basename "${inc%.inc}")
-    [ -f "$base.s" ] || { echo "[SKIP] $inc (no $base.s)"; continue; }
+    ref="$base.s"
+    [ -f "$ref" ] || ref="$INC_DIR/$base.s"
+    [ -f "$ref" ] || { echo "[SKIP] $inc (no $base.s)"; continue; }
     printf 'bits 64\n%%include "%s"\n%%include "%s"\n' "$MACROS" "$inc" > "$tmp/w.asm"
     "$NASM" -f bin -I. -o "$tmp/w.bin" "$tmp/w.asm"
-    ref="$base.s"
     if [ "$MCPU" = gfx1201 ]; then
         awk -f ../gfx1201/reference.awk "$ref" > "$tmp/gfx1201.s"
         ref="$tmp/gfx1201.s"
